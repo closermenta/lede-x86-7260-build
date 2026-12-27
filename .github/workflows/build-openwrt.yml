@@ -1,0 +1,139 @@
+name: Build OpenWrt x86_64 (Intel 7260)
+
+on:
+  workflow_dispatch:
+    inputs:
+      lan_ip:
+        description: 'Default LAN IP address'
+        required: true
+        type: string
+        default: '192.168.2.199'
+      enable_bluetooth:
+        description: 'Include Intel 7260 USB Bluetooth driver & firmware'
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: 'Publish compiled firmware to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib \
+            g++-multilib gettext genisoimage git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            llvm lrzsz libnsl-dev ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd xz-utils \
+            zlib1g-dev zstd
+
+      - name: Clone Lean LEDE source
+        run: git clone --depth 1 -b master https://github.com/coolsnowwolf/lede openwrt
+
+      - name: Add third-party feeds (diy-part1.sh)
+        working-directory: openwrt
+        run: |
+          chmod +x "${GITHUB_WORKSPACE}/scripts/diy-part1.sh"
+          bash "${GITHUB_WORKSPACE}/scripts/diy-part1.sh"
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply configuration and customizations (diy-part2.sh)
+        working-directory: openwrt
+        env:
+          LAN_IP: ${{ inputs.lan_ip }}
+          ENABLE_BLUETOOTH: ${{ inputs.enable_bluetooth }}
+        run: |
+          cp "${GITHUB_WORKSPACE}/configs/x86_64-7260.config" .config
+          chmod +x "${GITHUB_WORKSPACE}/scripts/diy-part2.sh"
+          bash "${GITHUB_WORKSPACE}/scripts/diy-part2.sh"
+          make defconfig
+
+      - name: Verify critical wireless and EFI symbols
+        working-directory: openwrt
+        run: |
+          for sym in \
+            CONFIG_PACKAGE_kmod-iwlwifi=y \
+            CONFIG_PACKAGE_iwlwifi-firmware-iwl7260=y \
+            CONFIG_PACKAGE_wpad-openssl=y \
+            CONFIG_GRUB_EFI_IMAGES=y; do
+            if ! grep -qx "$sym" .config; then
+              echo "::error::Missing required config symbol after make defconfig: $sym"
+              grep -E 'kmod-iwlwifi|iwlwifi-firmware-iwl7260|wpad-openssl|GRUB_EFI_IMAGES' .config || true
+              exit 1
+            fi
+          done
+          echo "All critical wireless and EFI symbols are enabled."
+
+      - name: Download source packages
+        working-directory: openwrt
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -l {} \;
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          echo "$(nproc) thread compile"
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Organize release assets
+        run: |
+          ls -la openwrt/bin/targets/x86/64/
+          mkdir -p release_assets
+          cp openwrt/bin/targets/x86/64/*squashfs-combined-efi.img.gz release_assets/
+          cp openwrt/bin/targets/x86/64/sha256sums release_assets/ || true
+          cp openwrt/bin/targets/x86/64/config.buildinfo release_assets/ || true
+          tar -czf release_assets/kmods-x86_64.tar.gz -C openwrt/bin/targets/x86/64 packages
+          ls -lh release_assets/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lede-x86_64-intel7260-${{ github.run_number }}
+          path: release_assets/
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: x86_64-7260-${{ github.run_number }}
+          name: OpenWrt/LEDE x86_64 UEFI + Intel 7260 (#${{ github.run_number }})
+          body: |
+            - Target: `x86/64` (`generic`, UEFI `squashfs-combined-efi.img.gz`)
+            - Partition layout: `64 MiB` kernel + `1024 MiB` rootfs
+            - Default LAN IP: `${{ inputs.lan_ip }}`
+            - Wireless: `kmod-iwlwifi`, `iwlwifi-firmware-iwl7260`, `wireless-regdb`, `iw`, `wpad-openssl`
+            - Bluetooth enabled: `${{ inputs.enable_bluetooth }}`
+            - Includes `kmods-x86_64.tar.gz` for future offline `kmod-*` installation matching this exact kernel.
+          files: release_assets/*
+          fail_on_unmatched_files: false
